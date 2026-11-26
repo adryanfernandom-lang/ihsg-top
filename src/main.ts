@@ -16,22 +16,48 @@ interface Stock {
 
 const STORAGE_KEY = 'ihsg-top-sell-v2';
 // Demo credentials only. For production, authenticate against a real backend.
-// Always-shown stocks (hardcoded). Their prices still come live from the API.
-const PINNED: { code: string; name: string }[] = [
-  { code: 'BBCA', name: 'Bank Central Asia' },
-  { code: 'TPIA', name: 'Chandra Asri Pacific' },
-];
-
 // Request pacing (HTTP 429 = too many requests; free plans are strict).
 const DISCOVER_EVERY = 5 * 60_000; // refresh the top-seller list every 5 min
 const PRICES_EVERY = 60_000; // refresh prices every 1 min
 const RATE_PAUSE = 5 * 60_000; // pause after a 429
+const PAGE_SIZE = 20; // stocks per page in the list
 const LAST_DISCOVER_KEY = 'ihsg-last-discover';
 const CFG_KEY = 'ihsg-api-cfg-v1';
 // Default GoAPI settings. Key is visible to anyone who can open this file or the served app.
 const DEFAULT_CFG = { baseUrl: 'https://api.goapi.io', apiKey: '6d89622b-8f30-55f4-5eec-996da0c5', topPath: '/stock/idx/top_loser', gainerPath: '/stock/idx/top_gainer' };
 const ADMIN_USER = 'admin';
 const ADMIN_PASS = 'admin123';
+
+// TradingView scanner: replaces GoAPI /stock/idx/prices for the stock list
+const TV_URL = 'https://scanner.tradingview.com/indonesia/scan?api_key=widget_user_token&label-product=heatmap-stock';
+const TV_COLUMNS = ['typespecs','change|60','change|240','change','Perf.W','Perf.1M','Perf.3M','Perf.6M','Perf.YTD','Perf.Y','premarket_change','postmarket_change','relative_volume_10d_calc','Volatility.D','gap','market_cap_basic','volume','volume|1W','volume|1M','Value.Traded','Value.Traded|1W','Value.Traded|1M','sector','sector.tr','logo','close|60','pricescale','name','description','update_mode'];
+const TV = { change: 3, price: 25, code: 27, name: 28 }; // indexes inside each row's "d" array
+const TV_BODY = JSON.stringify({
+  columns: TV_COLUMNS,
+  filter: [
+    { left: 'is_primary', operation: 'equal', right: true },
+    { left: 'market_cap_basic', operation: 'nempty' },
+    { left: 'exchange', operation: 'in_range', right: ['IDX'] },
+  ],
+  ignore_unknown_fields: false,
+  options: { lang: 'en', data_restrictions: 'PREV_BAR' },
+  sort: { sortBy: 'market_cap_basic', sortOrder: 'desc' },
+  markets: ['indonesia'],
+  filter2: {
+    operator: 'and',
+    operands: [
+      { operation: { operator: 'or', operands: [
+        { operation: { operator: 'and', operands: [
+          { expression: { left: 'type', operation: 'equal', right: 'stock' } },
+          { expression: { left: 'typespecs', operation: 'has', right: ['common'] } } ] } },
+        { operation: { operator: 'and', operands: [
+          { expression: { left: 'type', operation: 'equal', right: 'stock' } },
+          { expression: { left: 'typespecs', operation: 'has', right: ['preferred'] } } ] } },
+      ] } },
+      { expression: { left: 'typespecs', operation: 'has_none_of', right: ['pre-ipo'] } },
+    ],
+  },
+});
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -65,92 +91,9 @@ const today = () => new Date().toISOString().slice(0, 10);
         <span class="status" [class.err]="!!priceError()">{{ priceError() || statusText() }}</span>
       </div>
 
-      <h3 class="sec">Top 10 sell</h3>
-      <div class="panel"><div class="scroll">
-      <table>
-        <thead>
-          <tr>
-            <th>#</th><th>Code</th><th>Name</th>
-            <th class="num">Sell Volume (lot)</th>
-            <th class="num">Live Price (IDR)</th>
-            <th class="num">Change</th>
-            <th class="num">Sell Value (IDR)</th>
-            @if (isAdmin()) { <th>Actions</th> }
-          </tr>
-        </thead>
-        <tbody>
-          @for (s of top10(); track s.id; let i = $index) {
-            <tr>
-              <td><span class="rank" [class.r1]="i === 0" [class.r2]="i === 1" [class.r3]="i === 2">{{ i + 1 }}</span></td>
-              <td><strong>{{ s.code }}</strong></td>
-              <td>{{ s.name }}</td>
-              <td class="num vol">
-                <span class="bar" [style.width.%]="barPct(s)"></span>
-                <span class="v">{{ s.sellVolume.toLocaleString('id-ID') }}</span>
-              </td>
-              <td class="num">
-                {{ price(s).toLocaleString('id-ID') }}
-                @if (!live()[s.code]) { <small class="muted">manual</small> }
-              </td>
-              <td class="num" [class.up]="(live()[s.code]?.pct ?? 0) > 0" [class.down]="(live()[s.code]?.pct ?? 0) < 0">
-                @if (live()[s.code]; as q) { {{ q.pct > 0 ? '+' : '' }}{{ q.pct.toFixed(2) }}% } @else { - }
-              </td>
-              <td class="num">{{ (s.sellVolume * 100 * price(s)).toLocaleString('id-ID') }}</td>
-              @if (isAdmin()) {
-                <td class="actions">
-                  @if (s.source === 'manual') {
-                    <button (click)="startEdit(s)">Edit</button>
-                    <button class="danger" (click)="remove(s)">Remove</button>
-                  } @else { <small class="muted">auto</small> }
-                </td>
-              }
-            </tr>
-          } @empty {
-            <tr><td [attr.colspan]="isAdmin() ? 8 : 7" class="muted center">{{ emptyText() }}</td></tr>
-          }
-        </tbody>
-      </table>
-      </div></div>
-      <p class="note">Top sellers are today's biggest losers on the IDX and the highest list is today's top gainers. Both are found automatically and ranked by traded volume (or by the size of the move when volume is not provided). Past days show what this browser saved while the app was open.</p>
-
-      <h3 class="sec buyhead">Top 10 highest (top gainers)</h3>
-      <div class="panel buy"><div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>#</th><th>Code</th><th>Name</th>
-              <th class="num">Volume (lot)</th>
-              <th class="num">Live Price (IDR)</th>
-              <th class="num">Change</th>
-              <th class="num">Value (IDR)</th>
-            </tr>
-          </thead>
-          <tbody>
-            @for (s of buyTop10(); track s.id; let i = $index) {
-              <tr>
-                <td><span class="rank" [class.r1]="i === 0" [class.r2]="i === 1" [class.r3]="i === 2">{{ i + 1 }}</span></td>
-                <td><strong>{{ s.code }}</strong></td>
-                <td>{{ s.name }}</td>
-                <td class="num vol">
-                  <span class="bar" [style.width.%]="barPct(s)"></span>
-                  <span class="v">{{ s.sellVolume.toLocaleString('id-ID') }}</span>
-                </td>
-                <td class="num">{{ price(s).toLocaleString('id-ID') }}</td>
-                <td class="num" [class.up]="(live()[s.code]?.pct ?? s.pct ?? 0) > 0" [class.down]="(live()[s.code]?.pct ?? s.pct ?? 0) < 0">
-                  @if ((live()[s.code]?.pct ?? s.pct) != null) { {{ (live()[s.code]?.pct ?? s.pct ?? 0) > 0 ? '+' : '' }}{{ (live()[s.code]?.pct ?? s.pct ?? 0).toFixed(2) }}% } @else { - }
-                </td>
-                <td class="num">{{ (s.sellVolume * 100 * price(s)).toLocaleString('id-ID') }}</td>
-              </tr>
-            } @empty {
-              <tr><td colspan="7" class="muted center">{{ emptyText() }}</td></tr>
-            }
-          </tbody>
-        </table>
-      </div></div>
-
       <div class="listhead">
         <h3 class="sub">Stock list &amp; latest price ({{ watchlist().length }})</h3>
-        <input class="search" placeholder="Search code or name" [ngModel]="search()" (ngModelChange)="search.set($event)" />
+        <input class="search" placeholder="Search code or name" [ngModel]="search()" (ngModelChange)="search.set($event); page.set(1)" />
       </div>
       <div class="panel"><div class="scroll">
         <table>
@@ -158,27 +101,28 @@ const today = () => new Date().toISOString().slice(0, 10);
             <tr><th>Code</th><th>Name</th><th class="num">Latest price (IDR)</th><th class="num">Change</th></tr>
           </thead>
           <tbody>
-            @for (w of watchlist(); track w.code) {
+            @for (w of pagedList(); track w.code) {
               <tr>
-                <td><strong>{{ w.code }}</strong>@if (w.pinned) { <small class="muted">pinned</small> }</td>
+                <td><strong>{{ w.code }}</strong></td>
                 <td>{{ w.name }}</td>
-                <td class="num">
-                  @if (w.price != null) {
-                    {{ w.price.toLocaleString('id-ID') }}
-                    @if (!w.isLive) { <small class="muted">last saved</small> }
-                    @else if (w.asOf && !isToday(w.asOf)) { <small class="muted">as of {{ w.asOf }}</small> }
-                  } @else { - }
-                </td>
+                <td class="num">{{ w.price.toLocaleString('id-ID') }}</td>
                 <td class="num" [class.up]="(w.pct ?? 0) > 0" [class.down]="(w.pct ?? 0) < 0">
                   @if (w.pct != null) { {{ w.pct > 0 ? '+' : '' }}{{ w.pct.toFixed(2) }}% } @else { - }
                 </td>
               </tr>
             } @empty {
-              <tr><td colspan="4" class="muted center">No stocks to show yet.</td></tr>
+              <tr><td colspan="4" class="muted center">{{ loading() ? 'Loading stocks...' : (priceError() || 'No stocks to show yet.') }}</td></tr>
             }
           </tbody>
         </table>
       </div></div>
+      @if (watchlist().length > PAGE_SIZE) {
+        <div class="pager">
+          <button (click)="goPage(curPage() - 1)" [disabled]="curPage() === 1">Prev</button>
+          <span>Page {{ curPage() }} of {{ totalPages() }} &middot; {{ rangeText() }}</span>
+          <button (click)="goPage(curPage() + 1)" [disabled]="curPage() === totalPages()">Next</button>
+        </div>
+      }
 
       @if (isAdmin()) {
         @if (others().length) {
@@ -211,7 +155,7 @@ const today = () => new Date().toISOString().slice(0, 10);
             <input type="password" placeholder="GoAPI API key" [(ngModel)]="cfg.apiKey" />
             <button class="primary" (click)="saveCfg()">Save &amp; refresh</button>
           </div>
-          <small class="muted">The key is sent in the X-API-KEY header and stored in this browser. For production, point the base URL to your own backend proxy that holds the key.</small>
+          <small class="muted">The key is sent in the X-API-KEY header and stored in this browser. For production, point the base URL to your own backend proxy that holds the key. Stock list prices come from the TradingView scanner.</small>
         </section>
 
         <section class="card">
@@ -334,6 +278,7 @@ const today = () => new Date().toISOString().slice(0, 10);
     .panel.buy .rank.r3 { background:#a5d9c2; color:#0b4a30; }
     .panel.buy td.vol .bar { background:#dff3e9; }
     .panel.buy td.vol .v { color:#0b5a39; }
+    .pager { display:flex; align-items:center; justify-content:center; gap:14px; margin-top:14px; font-size:13.5px; color:var(--ink-2); flex-wrap:wrap; }
     .note { margin:12px 2px 0; color:var(--ink-2); font-size:12.5px; max-width:80ch; }
 
     @media (max-width:640px){
@@ -345,6 +290,7 @@ const today = () => new Date().toISOString().slice(0, 10);
   `],
 })
 export class App {
+  readonly PAGE_SIZE = PAGE_SIZE;
   stocks = signal<Stock[]>(this.load());
   selectedDate = signal(today());
   isAdmin = signal(sessionStorage.getItem('ihsg-admin') === '1');
@@ -359,6 +305,7 @@ export class App {
   formError = signal('');
 
   live = signal<Record<string, { price: number; pct: number; date?: string }>>({});
+  tvStocks = signal<{ code: string; name: string; price: number; pct: number }[]>([]); // from TradingView, market-cap order
   loading = signal(false);
   priceError = signal('');
   lastUpdate = signal<Date | null>(null);
@@ -418,35 +365,41 @@ export class App {
   })();
 
   async refresh(force = false) {
-    if (!this.cfg.apiKey) {
-      this.priceError.set('');
-      return;
-    }
     if (this.loading()) return;
     const now = Date.now();
-    if (now < this.blockedUntil) {
-      this.priceError.set(`Rate limit reached. Requests paused until ${new Date(this.blockedUntil).toLocaleTimeString('id-ID')}.`);
-      return;
-    }
     if (force && now - this.lastForce < 10_000) return; // ignore rapid repeat clicks
     if (!force && document.hidden) return; // don't poll from a background tab
     if (force) this.lastForce = now;
     this.loading.set(true);
     this.priceError.set('');
+    const errors: string[] = [];
     try {
-      if (force || now - this.lastDiscover >= DISCOVER_EVERY) {
-        await this.discover();
-        this.lastDiscover = Date.now();
-        try { localStorage.setItem(LAST_DISCOVER_KEY, String(this.lastDiscover)); } catch {}
+      // GoAPI discovery (needs the GoAPI key). Failure here must not block the stock list.
+      if (this.cfg.apiKey) {
+        if (now < this.blockedUntil) {
+          errors.push(`GoAPI rate limit reached. Paused until ${new Date(this.blockedUntil).toLocaleTimeString('id-ID')}.`);
+        } else if (force || now - this.lastDiscover >= DISCOVER_EVERY) {
+          try {
+            await this.discover();
+            this.lastDiscover = Date.now();
+            try { localStorage.setItem(LAST_DISCOVER_KEY, String(this.lastDiscover)); } catch {}
+          } catch (e: any) {
+            errors.push(e?.message ?? String(e));
+          }
+        }
       }
+      // TradingView stock list + prices (no key needed)
       if (force || now - this.lastPrices >= PRICES_EVERY) {
-        await this.fetchPrices();
-        this.lastPrices = Date.now();
+        try {
+          await this.fetchPrices();
+          this.lastPrices = Date.now();
+        } catch (e: any) {
+          errors.push(`Stock list failed: ${e?.message ?? e}`);
+        }
       }
-    } catch (e: any) {
-      this.priceError.set(e?.message ?? String(e));
     } finally {
       this.loading.set(false);
+      if (errors.length) this.priceError.set(errors.join(' | '));
     }
   }
 
@@ -508,27 +461,32 @@ export class App {
     this.lastUpdate.set(new Date());
   }
 
+  /** Stock list from the TradingView scanner: d[27] = code, d[25] = price, d[28] = name, d[3] = change %. */
   private async fetchPrices() {
-    const codes = [...new Set([...PINNED.map((p) => p.code), ...this.stocks().map((s) => s.code)])];
-    if (!codes.length) return;
-    const json = await this.get('/stock/idx/prices', `symbols=${codes.join(',')}`);
-    const rows: any[] = json?.data?.results ?? json?.data ?? [];
-    const out: Record<string, { price: number; pct: number; date?: string }> = {};
+    // text/plain keeps this a simple CORS request (no preflight), same as the TradingView widget
+    const res = await fetch(TV_URL, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'text/plain;charset=UTF-8' },
+      body: TV_BODY,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} from TradingView`);
+    const json = await res.json();
+    const rows: { s: string; d: any[] }[] = json?.data ?? [];
+    const list: { code: string; name: string; price: number; pct: number }[] = [];
+    const quotes: Record<string, { price: number; pct: number }> = {};
     for (const r of rows) {
-      const code = String(r.symbol ?? r.ticker ?? '').toUpperCase();
-      const price = Number(r.close ?? r.price ?? r.last);
+      const code = String(r.d?.[TV.code] ?? '').toUpperCase(); // d[27]
+      const price = Number(r.d?.[TV.price]); // d[25]
       if (!code || !isFinite(price)) continue;
-      let pct = Number(r.change_pct ?? r.percent ?? r.pct ?? NaN);
-      if (!isFinite(pct)) {
-        const ch = Number(r.change ?? 0);
-        pct = price - ch ? (ch / (price - ch)) * 100 : this.live()[code]?.pct ?? 0;
-      }
-      out[code] = { price, pct, date: r.date ? String(r.date) : undefined };
+      const pct = Number(r.d?.[TV.change]); // d[3], already a percentage
+      const item = { code, name: String(r.d?.[TV.name] ?? code), price, pct: isFinite(pct) ? pct : 0 };
+      list.push(item);
+      quotes[code] = { price: item.price, pct: item.pct };
     }
-    if (Object.keys(out).length) {
-      this.live.set({ ...this.live(), ...out });
-      this.lastUpdate.set(new Date());
-    }
+    if (!list.length) throw new Error('TradingView returned no stocks.');
+    this.tvStocks.set(list);
+    this.live.set({ ...this.live(), ...quotes });
+    this.lastUpdate.set(new Date());
   }
 
   private save$(list: Stock[]) {
@@ -543,30 +501,24 @@ export class App {
   );
   search = signal('');
   watchlist = computed(() => {
-    const byCode = new Map<string, Stock>();
-    for (const s of [...this.stocks()].sort((a, b) => a.date.localeCompare(b.date))) byCode.set(s.code, s);
     const q = this.search().trim().toUpperCase();
-    const live = this.live();
-    const pinnedCodes = PINNED.map((p) => p.code);
-    const rows = [
-      ...PINNED.map((p) => ({ code: p.code, name: p.name, saved: byCode.get(p.code), pinned: true })),
-      ...[...byCode.values()]
-        .filter((s) => !pinnedCodes.includes(s.code))
-        .sort((a, b) => a.code.localeCompare(b.code))
-        .map((s) => ({ code: s.code, name: s.name, saved: s, pinned: false })),
-    ];
-    return rows
-      .filter((r) => !q || r.code.includes(q) || r.name.toUpperCase().includes(q))
-      .map((r) => ({
-        code: r.code,
-        name: r.name,
-        pinned: r.pinned,
-        price: live[r.code]?.price ?? (r.saved?.price || null),
-        pct: live[r.code]?.pct ?? r.saved?.pct,
-        isLive: !!live[r.code],
-        asOf: live[r.code]?.date,
-      }));
+    return this.tvStocks().filter((r) => !q || r.code.includes(q) || r.name.toUpperCase().includes(q));
   });
+  page = signal(1);
+  totalPages = computed(() => Math.max(1, Math.ceil(this.watchlist().length / PAGE_SIZE)));
+  curPage = computed(() => Math.min(this.page(), this.totalPages()));
+  pagedList = computed(() => {
+    const start = (this.curPage() - 1) * PAGE_SIZE;
+    return this.watchlist().slice(start, start + PAGE_SIZE);
+  });
+  rangeText = computed(() => {
+    const total = this.watchlist().length;
+    const start = (this.curPage() - 1) * PAGE_SIZE;
+    return `${total ? start + 1 : 0}-${Math.min(start + PAGE_SIZE, total)} of ${total}`;
+  });
+  goPage(n: number) {
+    this.page.set(Math.min(Math.max(1, n), this.totalPages()));
+  }
 
   barPct(s: Stock): number {
     const max = (s.side === 'buy' ? this.buyTop10() : this.top10())[0]?.sellVolume ?? 0;
