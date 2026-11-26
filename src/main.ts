@@ -18,7 +18,18 @@ const STORAGE_KEY = 'ihsg-top-sell-v2';
 // Demo credentials only. For production, authenticate against a real backend.
 // Request pacing (HTTP 429 = too many requests; free plans are strict).
 const DISCOVER_EVERY = 5 * 60_000; // refresh the top-seller list every 5 min
-const PRICES_EVERY = 60_000; // refresh prices every 1 min
+const STOCKS_EVERY = 1000; // poll the TradingView stock list every 1 second
+// IDX trading sessions in Jakarta time (WIB), as minutes since midnight. Edit here to change them.
+const MARKET_TZ = 'Asia/Jakarta';
+const SESSIONS: [number, number][] = [[9 * 60, 12 * 60], [13 * 60, 16 * 60]]; // 09:00-12:00 and 13:00-16:00
+function isMarketOpen(): boolean {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: MARKET_TZ, hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date());
+  const h = Number(parts.find((p) => p.type === 'hour')?.value) % 24;
+  const m = Number(parts.find((p) => p.type === 'minute')?.value);
+  const t = h * 60 + m;
+  return SESSIONS.some(([from, to]) => t >= from && t < to);
+}
+const STOCKS_BACKOFF = 10_000; // pause polling this long after a failed request
 const RATE_PAUSE = 5 * 60_000; // pause after a 429
 const PAGE_SIZE = 20; // stocks per page in the list
 const LAST_DISCOVER_KEY = 'ihsg-last-discover';
@@ -88,7 +99,7 @@ const today = () => new Date().toISOString().slice(0, 10);
         </label>
         <button (click)="refresh(true)" [disabled]="loading()">{{ loading() ? 'Loading...' : 'Refresh' }}</button>
         <span class="count">{{ dayStocks().length }} entries</span>
-        <span class="status" [class.err]="!!priceError()">{{ priceError() || statusText() }}</span>
+        <span class="status" [class.err]="!!errorText()">{{ errorText() || statusText() }}</span>
       </div>
 
       <div class="listhead">
@@ -111,7 +122,7 @@ const today = () => new Date().toISOString().slice(0, 10);
                 </td>
               </tr>
             } @empty {
-              <tr><td colspan="4" class="muted center">{{ loading() ? 'Loading stocks...' : (priceError() || 'No stocks to show yet.') }}</td></tr>
+              <tr><td colspan="4" class="muted center">{{ loading() ? 'Loading stocks...' : (errorText() || 'No stocks to show yet.') }}</td></tr>
             }
           </tbody>
         </table>
@@ -308,16 +319,25 @@ export class App {
   tvStocks = signal<{ code: string; name: string; price: number; pct: number }[]>([]); // from TradingView, market-cap order
   loading = signal(false);
   priceError = signal('');
+  tvError = signal('');
+  errorText = computed(() => [this.priceError(), this.tvError()].filter(Boolean).join(' | '));
   lastUpdate = signal<Date | null>(null);
+  marketOpen = signal(isMarketOpen());
   statusText = computed(() => {
     const t = this.lastUpdate();
-    return t ? `Updated ${t.toLocaleTimeString('id-ID')}` : 'No live data yet';
+    const base = t ? `Updated ${t.toLocaleTimeString('id-ID')}` : 'No live data yet';
+    return this.marketOpen() ? base : `Market closed (09:00-12:00, 13:00-16:00 WIB) · ${base}`;
   });
   cfg = this.loadCfg();
 
   constructor() {
     this.refresh();
-    setInterval(() => this.refresh(), 30000); // checks every 30s; real API calls are throttled inside refresh()
+    setInterval(() => this.refresh(), 30000); // GoAPI discovery; real calls are throttled inside refresh()
+    this.pollStocks();
+    setInterval(() => {
+      this.marketOpen.set(isMarketOpen());
+      this.pollStocks(); // every second, but only during trading sessions (see pollStocks)
+    }, STOCKS_EVERY);
   }
 
   price(s: Stock): number {
@@ -358,7 +378,8 @@ export class App {
   }
 
   private blockedUntil = 0;
-  private lastPrices = 0;
+  private tvBusy = false; // a request is in flight (never overlap calls)
+  private tvPausedUntil = 0;
   private lastForce = 0;
   private lastDiscover = (() => {
     try { return Number(localStorage.getItem(LAST_DISCOVER_KEY)) || 0; } catch { return 0; }
@@ -388,18 +409,27 @@ export class App {
           }
         }
       }
-      // TradingView stock list + prices (no key needed)
-      if (force || now - this.lastPrices >= PRICES_EVERY) {
-        try {
-          await this.fetchPrices();
-          this.lastPrices = Date.now();
-        } catch (e: any) {
-          errors.push(`Stock list failed: ${e?.message ?? e}`);
-        }
-      }
+      if (force) { this.tvPausedUntil = 0; this.pollStocks(true); } // manual Refresh also reloads the stock list right away
     } finally {
       this.loading.set(false);
       if (errors.length) this.priceError.set(errors.join(' | '));
+    }
+  }
+
+  /** Polls the TradingView stock list every second during trading hours. Skips if a call is still running, the tab is hidden, or we are backing off. */
+  async pollStocks(force = false) {
+    if (this.tvBusy || document.hidden || Date.now() < this.tvPausedUntil) return;
+    // Outside trading sessions: only load once if we have no data yet (shows the last close); Refresh button always works.
+    if (!force && !isMarketOpen() && this.tvStocks().length) return;
+    this.tvBusy = true;
+    try {
+      await this.fetchPrices();
+      this.tvError.set('');
+    } catch (e: any) {
+      this.tvPausedUntil = Date.now() + STOCKS_BACKOFF;
+      this.tvError.set(`Stock list failed: ${e?.message ?? e}. Retrying in ${STOCKS_BACKOFF / 1000}s.`);
+    } finally {
+      this.tvBusy = false;
     }
   }
 
